@@ -695,4 +695,3 @@ class FetchL1Plugin(var translationStorageParameter: Any,
   val regions = Handle[ArrayBuffer[PmaRegion]]()
   val pmaBuilder = during build new PmaLogic(logic.ctrl.pmaPort, regions.filter(_.isExecutable))
 }
-

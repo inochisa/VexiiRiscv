@@ -93,7 +93,8 @@ case class MmuTlbStorageEntryParam(
   vmidWidth: Int,
   checkUser: Boolean,
   checkGlobal: Boolean,
-  checkGuest: Boolean
+  checkGuest: Boolean,
+  checkDirty: Boolean
 )
 
 case class MmuTlbStorageEntryQuery(
@@ -122,6 +123,7 @@ class MmuTlbStorageEntry(
   val allowUser = p.checkUser generate Bool()
   val guest = p.checkGuest generate Bool()
   val global = p.checkGlobal generate Bool()
+  val dirty = p.checkDirty generate Bool()
 
   def hit(address : UInt) = /*valid && */virtualAddress === address(spec.levels(levelId).virtualOffset + log2Up(depth), vw - log2Up(depth) bits)
   def hit(query : MmuTlbStorageEntryQuery): Bool = {
@@ -327,8 +329,10 @@ class MmuPlugin(var spec : MmuSpec,
     val access = host[TranslatedDBusAccessService]
     val pcs = host.get[PerformanceCounterService]
     val mcp = host[MmuCtrlPlugin]
+    val pte = host.get[PteUpdatePlugin]
 
     val accessLock = retains(access.accessRetainer)
+    val pteLock = pte.map(p => retains(p.accessRetainer))
     val buildBefore = retains(List(host[PipelineBuilderPlugin].elaborationLock) ++ pcs.map(_.elaborationLock))
 
     awaitBuild()
@@ -347,6 +351,10 @@ class MmuPlugin(var spec : MmuSpec,
 
     accessLock.release()
 
+    val pteUpdate = pte.map(_.newPteUpdate(0, priv.implementHypervisor, spec.entryBytes))
+
+    pteLock.foreach(_.release())
+
     def physCap(range : Range) = (range.high min physicalWidth-1) downto range.low
 
     assert(HART_COUNT.get == 1)
@@ -359,6 +367,10 @@ class MmuPlugin(var spec : MmuSpec,
     val vsstatus = mcp.logic.vsstatus
     val hgatp = mcp.logic.hgatp
 
+    val madue = mcp.logic.madue
+    val hadue = mcp.logic.hadue
+    def adue(guest: Bool) = guest.mux(hadue, madue)
+
     portsLock.await()
 
     assert(storageSpecs.map(_.p.priority).distinct.size == storageSpecs.size, "MMU storages needs different priorities")
@@ -368,7 +380,8 @@ class MmuPlugin(var spec : MmuSpec,
       vmidWidth   = mcp.p.vmidWidth,
       checkUser   = true,
       checkGlobal = withGlobalCheck,
-      checkGuest  = priv.implementHypervisor
+      checkGuest  = priv.implementHypervisor,
+      checkDirty  = pte.nonEmpty
     )
     val storages = for(ss <- storageSpecs) yield new MmuTlbStorage(spec, physicalWidth, tlbGenerateParam, ss)
 
@@ -401,6 +414,8 @@ class MmuPlugin(var spec : MmuSpec,
       lineAllowRead      : Bool,
       lineAllowWrite     : Bool,
       lineAllowUser      : Bool,
+      lineIsAccessed     : Bool,
+      lineIsDirty        : Bool,
     )
 
     def permissionCheck(req: PermissionCheckRequest) = new Area {
@@ -423,6 +438,9 @@ class MmuPlugin(var spec : MmuSpec,
       val writeCheck    = requestWrite && !allow_write
       val executeCheck  = requestExecute && !allow_execute
       val page_fault    = privCheck || readCheck || writeCheck || executeCheck
+      val needAccess    = !page_fault && !lineIsAccessed
+      val needDirty     = !page_fault && requestWrite && allow_write && !lineIsDirty
+      val needUpdate    = needAccess || needDirty
     }
 
     // Implement the hardware of very MMU ports on their respective pipelines / storages
@@ -471,6 +489,7 @@ class MmuPlugin(var spec : MmuSpec,
         val lineAllowWrite   = entriesMux(_.allowWrite)
         val lineAllowUser    = entriesMux(_.allowUser)
         val lineTranslated   = entriesMux(_.physicalAddressFrom(ps.req.PRE_ADDRESS))
+        val lineIsDirty      = pte.nonEmpty.mux(entriesMux(_.dirty), True)
 
         val permReq = PermissionCheckRequest(
           isGuestAccess       = isGuestAccess,
@@ -483,6 +502,8 @@ class MmuPlugin(var spec : MmuSpec,
           lineAllowRead       = lineAllowRead,
           lineAllowWrite      = lineAllowWrite,
           lineAllowUser       = lineAllowUser,
+          lineIsAccessed      = True,
+          lineIsDirty         = lineIsDirty,
         )
 
         val permRsp = permissionCheck(permReq)
@@ -497,10 +518,15 @@ class MmuPlugin(var spec : MmuSpec,
 
         import ps.rsp.keys._
         when(requireMmuLockup) {
+          val permissionFault = hit && permRsp.page_fault
+          val needUpdate    = hit && pte.nonEmpty.mux(permRsp.needUpdate, False)
+          val adUpdate      = needUpdate && adue(isGuestAccess)
+          val page_fault    = permissionFault || (needUpdate && !adue(isGuestAccess))
+
           HAZARD        := False
-          REFILL        := !(hit || badAddress)
+          REFILL        := (!hit || adUpdate) && !badAddress
           TRANSLATED    := lineTranslated
-          PAGE_FAULT    := permRsp.page_fault || badAddress
+          PAGE_FAULT    := page_fault || badAddress
           ACCESS_FAULT  := False
         } otherwise {
           HAZARD        := False
@@ -522,6 +548,7 @@ class MmuPlugin(var spec : MmuSpec,
     val refill = new StateMachine{
       val IDLE = new State
       val CMD, RSP, REFILL, DONE = List.fill(spec.levels.size)(new State)
+      val UPDATE_CMD, UPDATE_RSP = List.fill(spec.levels.size)(new State)
 
       val busy = !isActive(IDLE)
       val virtual = Reg(UInt(MIXED_WIDTH bits))
@@ -538,6 +565,7 @@ class MmuPlugin(var spec : MmuSpec,
       val isGlobal = Reg(Bool())
       val asid = Reg(Bits(asidWidth bits))
       val vmid = Reg(B(0, mcp.p.vmidWidth bits))
+      val implicitGuestFaultIsWrite = RegInit(False)
 
       arbiter.io.output.ready := False
       IDLE whenIsActive {
@@ -546,6 +574,7 @@ class MmuPlugin(var spec : MmuSpec,
             Mux(arbiter.io.output.indirect, vsatp.ppn, satp.ppn),
             satp.ppn
           )
+          implicitGuestFaultIsWrite := False
           portOhReg := arbiter.io.chosenOH
           storageOhReg := UIntToOh(arbiter.io.output.storageId)
           storageEnable := arbiter.io.output.storageEnable
@@ -572,12 +601,20 @@ class MmuPlugin(var spec : MmuSpec,
         }
       })
 
+      val inject = pteUpdate.nonEmpty generate new Area {
+        val rsp = Stream(TranslatedDBusAccessRsp())
+        rsp.valid := False
+        rsp.payload.assignDontCare()
+      }
+
       val load = new Area{
         val address = Reg(UInt(PHYSICAL_WIDTH bits))
 
         def cmd = accessBus.cmd
-        val rspUnbuffered = accessBus.rsp
-        val rsp = rspUnbuffered.toStream.stage()
+        val responds = ArrayBuffer[Stream[TranslatedDBusAccessRsp]](accessBus.rsp.toStream)
+        if (pteUpdate.nonEmpty) responds += inject.rsp
+        val arbiter = StreamArbiterFactory().roundRobin.transactionLock.buildOn(responds)
+        val rsp = arbiter.io.output.stage()
         rsp.ready := False
         val readed = rsp.data.subdivideIn(spec.entryBytes*8 bits).read((address >> log2Up(spec.entryBytes)).resized)
 
@@ -589,9 +626,11 @@ class MmuPlugin(var spec : MmuSpec,
         val flags = readed.resized.as(MmuEntryFlags())
         val leaf = flags.R || flags.X
         val reservedFault = (readed & spec.pteReserved).orR
+        val allowAdUpdate = adue(isTwoStage)
+        val missingAccessFault = if (pteUpdate.nonEmpty) False else leaf && !flags.A
         val exception = !flags.V || (!flags.R && flags.W) || rsp.error.orR ||
                         (!leaf && (flags.D | flags.A | flags.U)) ||
-                        (leaf && !flags.A) ||
+                        missingAccessFault ||
                         reservedFault
         val levelToPhysicalAddress = List.fill(spec.levels.size)(UInt(spec.physicalWidth bits))
         val levelException = List.fill(spec.levels.size)(False)
@@ -622,13 +661,28 @@ class MmuPlugin(var spec : MmuSpec,
           requestExecute = permission.execute,
           lineAllowExecute = load.flags.X,
           lineAllowRead = load.flags.R,
-          lineAllowWrite = load.flags.W && load.flags.D,
+          lineAllowWrite = pteUpdate.nonEmpty.mux(load.flags.W, load.flags.W && load.flags.D),
           lineAllowUser = load.flags.U,
+          lineIsAccessed = pteUpdate.nonEmpty.mux(load.flags.A, True),
+          lineIsDirty = pteUpdate.nonEmpty.mux(load.flags.D, True),
         )
 
         val rsp = permissionCheck(req)
       }
 
+      val update = pteUpdate.map(port => new Area {
+        val cmd = port.cmd
+        val rsp = port.rsp
+
+        cmd.valid    := False
+        cmd.address  := load.address
+        cmd.expected := load.readed.resized
+        cmd.mask.A   := permCheck.rsp.needAccess
+        cmd.mask.D   := permCheck.rsp.needDirty
+        if (priv.implementHypervisor) cmd.guest := isTwoStage
+
+        rsp.ready := False
+      })
 
       for (port <- refillPorts; rsp = port.rsp) {
         rsp.valid := False
@@ -673,6 +727,7 @@ class MmuPlugin(var spec : MmuSpec,
         val accessFault = pteReadError || (!pteFault && !permissionFault && leafAccessFault)
         val guestFault = shadowReadError && !pteReadError
         val translationFault = pteFault || leafAccessFault
+        val adFault = !translationFault && permCheck.rsp.needUpdate && !load.allowAdUpdate
 
         def doneLogic() : Unit = {
           val translatedAddress = load.levelToPhysicalAddress(levelId)
@@ -689,14 +744,17 @@ class MmuPlugin(var spec : MmuSpec,
 
           refillPorts.map(_.rsp).foreach { o =>
             o.bypass := False
-            o.pageFault := Mux(pteFault, pageFault, permissionFault)
+            o.pageFault := Mux(pteFault, pageFault, permissionFault || adFault)
             o.accessFault := accessFault
             o.guestFault := shadowReadError
             o.pf  := pageFault
+            o.hr  := isTwoStage && shadowReadError && !implicitGuestFaultIsWrite
+            o.hw  := isTwoStage && shadowReadError && implicitGuestFaultIsWrite
+            o.hx  := False
             o.ae_ptw    := accessFault && !load.leaf
             o.ae_final  := accessFault && load.leaf //Note so sure
             o.level := spec.levels.size - 1 - levelId
-            o.address := Mux(translationFault || permissionFault,
+            o.address := Mux(translationFault || permissionFault || adFault,
               Mux(shadowReadError, load.readed.asUInt, load.address),
               translatedAddress
             ).resized
@@ -704,9 +762,18 @@ class MmuPlugin(var spec : MmuSpec,
         }
 
         def rspCheck(): Unit = {
-          when(!storageEnable || translationFault) {
+          val context = WhenBuilder()
+
+          context.when(translationFault || permissionFault || adFault) {
             goto(DONE(levelId))
-          } otherwise {
+          }
+          if (pte.nonEmpty) context.when(load.allowAdUpdate && permCheck.rsp.needUpdate) {
+            goto(UPDATE_CMD(levelId))
+          }
+          context.when(!storageEnable) {
+            goto(DONE(levelId))
+          }
+          context.otherwise {
             goto(REFILL(levelId))
           }
         }
@@ -742,6 +809,41 @@ class MmuPlugin(var spec : MmuSpec,
           }
         }
 
+        pteUpdate.map(port => {
+          val cmd = port.cmd
+          val rsp = port.rsp
+
+          UPDATE_CMD(levelId) whenIsActive{
+            cmd.valid    := True
+            when (cmd.ready) {
+              load.rsp.ready := True
+              goto(UPDATE_RSP(levelId))
+            }
+          }
+
+          UPDATE_RSP(levelId) whenIsActive{
+            when (rsp.valid) {
+              when(rsp.redo) {
+                goto(CMD(levelId))
+                rsp.ready := True
+              } otherwise {
+                implicitGuestFaultIsWrite := rsp.implicitWrite
+                inject.rsp.valid := True
+                inject.rsp.data  := rsp.data
+                inject.rsp.error := rsp.error
+                when (inject.rsp.ready) {
+                  rsp.ready := True
+                  when (!storageEnable || rsp.error.orR) {
+                    goto(DONE(levelId))
+                  } otherwise {
+                    goto(REFILL(levelId))
+                  }
+                }
+              }
+            }
+          }
+        })
+
         REFILL(levelId) whenIsActive {
           for((storage, sid) <- storages.zipWithIndex){
             val storageLevelId = storage.self.p.levels.filter(_.id <= levelId).map(_.id).max
@@ -757,11 +859,15 @@ class MmuPlugin(var spec : MmuSpec,
             if (asidWidth > 0) storageLevel.write.data.asid := asid
             if (mcp.p.vmidWidth > 0) storageLevel.write.data.vmid := vmid
             storageLevel.write.data.allowRead       := load.flags.R
-            storageLevel.write.data.allowWrite      := load.flags.W && load.flags.D
+            storageLevel.write.data.allowWrite      := load.flags.W
+            if (pteUpdate.isEmpty) storageLevel.write.data.allowWrite clearWhen(!load.flags.D)
             storageLevel.write.data.allowExecute    := load.flags.X
             storageLevel.write.data.allowUser       := load.flags.U
             if (asidWidth > 0) storageLevel.write.data.global := isGlobal
             if (priv.implementHypervisor) storageLevel.write.data.guest := isTwoStage
+            if (pteUpdate.nonEmpty) {
+              storageLevel.write.data.dirty := load.flags.D
+            }
 
             storageLevel.allocId.increment()
           }

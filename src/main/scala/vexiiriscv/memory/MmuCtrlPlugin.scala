@@ -33,6 +33,7 @@ class MmuCtrlPlugin(val p: MmuCtrlParameters, supportSatpMode: Boolean, supportH
   val logic = during setup new Area {
     val priv = host[PrivilegedPlugin]
     val csr = host[CsrAccessPlugin]
+    val pte = host.get[PteUpdatePlugin]
 
     val csrLock = retains(csr.csrLock)
 
@@ -115,6 +116,28 @@ class MmuCtrlPlugin(val p: MmuCtrlParameters, supportSatpMode: Boolean, supportH
         }
       }
     }
+
+    val menvcfg = pte.nonEmpty generate new Area {
+      val adue = RegInit(False)
+
+      if (Riscv.XLEN.get == 32) {
+        csr.readWrite(adue, CSR.MENVCFGH, 29)
+      } else {
+        csr.readWrite(adue, CSR.MENVCFG, 61)
+      }
+    }
+    val madue = pte.nonEmpty.mux(menvcfg.adue, False)
+
+    val henvcfg = pte.nonEmpty generate new Area {
+      val adue = RegInit(False)
+
+      if (Riscv.XLEN.get == 32) {
+        csr.readWrite(adue, CSR.HENVCFGH, 29)
+      } else {
+        csr.readWrite(adue, CSR.HENVCFG, 61)
+      }
+    }
+    val hadue = pte.nonEmpty.mux(henvcfg.adue, False)
 
     csrLock.release()
   }
