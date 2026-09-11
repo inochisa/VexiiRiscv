@@ -238,11 +238,13 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
     val update = dbusUpdates.nonEmpty generate new Area {
       val cmd = updateBus.cmd
       val rsp = updateBus.rsp
+      val source = UInt(log2Up(dbusUpdates.size max 2) bits)
 
       cmd.valid := False
       cmd.payload.assignDontCare()
+      source := 0
 
-      val fsm = for (tda <- dbusUpdates) yield new StateMachine {
+      val fsm = for ((tda, sourceId) <- dbusUpdates.zipWithIndex) yield new StateMachine {
         val generateTransPort = withAtsRedo && tda.requestGuest
         val IDLE, CMD, RSP = new State
         val ATS = new State
@@ -320,6 +322,7 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
             cmd.cas       := req.cas
             cmd.expected  := req.expected
             cmd.data      := req.data
+            source        := sourceId
             when (cmd.ready) {
               goto(RSP)
             }

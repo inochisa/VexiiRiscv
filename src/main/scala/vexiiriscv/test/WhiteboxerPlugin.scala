@@ -10,6 +10,7 @@ import vexiiriscv.decode.{Decode, DecodePipelinePlugin, DecoderPlugin}
 import vexiiriscv.execute._
 import vexiiriscv.execute.lsu._
 import vexiiriscv.fetch.{Fetch, FetchPipelinePlugin}
+import vexiiriscv.memory.TranslatedDBusAccessPlugin
 import vexiiriscv.misc.{PipelineBuilderPlugin, PrivilegedPlugin, TrapPlugin}
 import vexiiriscv.prediction.{BtbPlugin, LearnCmd, LearnPlugin}
 import vexiiriscv.regfile.{RegFileWrite, RegFileWriter, RegFileWriterService}
@@ -221,7 +222,7 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
 
       val lp = host.get[LsuPlugin] map (p => new Area {
         val c = p.logic.onWb
-        fire := c.storeFire
+        fire := c.storeFire && c(p.logic.FROM_LSU)
         hartId := c(Global.HART_ID)
         uopId := c(Decode.UOP_ID)
         size := c(AguPlugin.SIZE)
@@ -269,9 +270,79 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
       })
       val lp = host.get[LsuPlugin] map (p => new Area {
         val c = p.logic.onWb
-        fire := c.storeBroadcast
+        fire := c.storeBroadcast && (c(p.logic.FROM_LSU) || c(p.logic.FROM_WB))
         hartId := c(Global.HART_ID)
         storeId := c(Decode.STORE_ID)
+      })
+    }
+
+    val pteUpdateBroadcast = new Area {
+      val fire = Bool()
+      val hartId = Global.HART_ID()
+      val size = UInt(2 bits)
+      val address = Global.PHYSICAL_ADDRESS()
+      val expected = Bits(Riscv.XLEN bits)
+      val data = Bits(Riscv.XLEN bits)
+      val observed = Bits(Riscv.XLEN bits)
+      val error = Bool()
+      val source = UInt(8 bits)
+      val cas = Bool()
+      val updated = Bool()
+      SimPublic(fire, hartId, size, address, expected, data, observed,
+        error, source, cas, updated)
+
+      fire := False
+      hartId := U(0).resized
+      size := U(0).resized
+      address := U(0).resized
+      expected := B(0, Riscv.XLEN bits)
+      data := B(0, Riscv.XLEN bits)
+      observed := B(0, Riscv.XLEN bits)
+      error := False
+      source := U(0).resized
+      cas := False
+      updated := False
+
+      val tap = host.get[TranslatedDBusAccessPlugin].filter(_.dbusUpdates.nonEmpty).map(p => new Area {
+        val bus = p.logic.updateBus
+        assert(p.dbusUpdates.size <= 256)
+
+        val pending = RegInit(False)
+        val pendingAddress = Reg(Global.PHYSICAL_ADDRESS())
+        val pendingSize = Reg(UInt(2 bits))
+        val pendingExpected = Reg(Bits(Riscv.XLEN bits))
+        val pendingData = Reg(Bits(Riscv.XLEN bits))
+        val pendingSource = Reg(UInt(8 bits))
+        val pendingCas = Reg(Bool())
+
+        when(bus.cmd.fire) {
+          assert(!pending, "physical update context was overwritten")
+          pending := True
+          pendingAddress := bus.cmd.address
+          pendingSize := bus.cmd.size
+          pendingExpected := bus.cmd.expected
+          pendingData := bus.cmd.data
+          pendingSource := p.logic.update.source.resized
+          pendingCas := bus.cmd.cas
+        }
+
+        when(bus.rsp.valid) {
+          assert(pending, "physical update response had no request context")
+          pending := False
+        }
+
+        when(bus.rsp.valid && !bus.rsp.redo) {
+          fire := True
+          size := pendingSize
+          address := pendingAddress
+          expected := pendingExpected
+          data := pendingData
+          observed := bus.rsp.data
+          error := bus.rsp.error
+          source := pendingSource
+          cas := pendingCas
+          updated := bus.rsp.updated
+        }
       })
     }
 
@@ -314,6 +385,7 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
       val storeCommit = new StoreCommitProxy()
       val storeConditional = new StoreConditionalProxy()
       val storeBroadcast = new StoreBroadcastProxy()
+      val pteUpdateBroadcast = new PteUpdateBroadcastProxy()
       val learns = self.prediction.learns.map(learn => new LearnProxy(learn)).toArray
       val perf = new PerfProxy()
       val trap = self.trap.ports.indices.map(new TrapProxy(_)).toArray
@@ -477,6 +549,20 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
       val fire = storeBroadcast.fire.simProxy()
       val hartId = storeBroadcast.hartId.simProxy()
       val storeId = storeBroadcast.storeId.simProxy()
+    }
+
+    class PteUpdateBroadcastProxy {
+      val fire = pteUpdateBroadcast.fire.simProxy()
+      val hartId = pteUpdateBroadcast.hartId.simProxy()
+      val size = pteUpdateBroadcast.size.simProxy()
+      val address = pteUpdateBroadcast.address.simProxy()
+      val expected = pteUpdateBroadcast.expected.simProxy()
+      val data = pteUpdateBroadcast.data.simProxy()
+      val observed = pteUpdateBroadcast.observed.simProxy()
+      val error = pteUpdateBroadcast.error.simProxy()
+      val source = pteUpdateBroadcast.source.simProxy()
+      val cas = pteUpdateBroadcast.cas.simProxy()
+      val updated = pteUpdateBroadcast.updated.simProxy()
     }
 
     class LearnProxy(port: Flow[LearnCmd]) {
