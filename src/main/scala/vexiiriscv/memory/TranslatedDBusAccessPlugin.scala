@@ -103,6 +103,7 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
       for (tda <- dbusAccesses) {
         tda.rsp.valid := False
         tda.rsp.error := B(0)
+        tda.rsp.dirtyLogFault := False
         tda.rsp.data.assignDontCare()
       }
 
@@ -194,11 +195,12 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
           when(atsPort.rsp.valid) {
             atsPort.rsp.ready := True
             /* check permission */
-            when (atsPort.rsp.pageFault || atsPort.rsp.accessFault) {
+            when (atsPort.rsp.pageFault || atsPort.rsp.accessFault || atsPort.rsp.dirtyLogFault) {
               trsp.valid          := True
               trsp.data           := atsPort.rsp.address.asBits.resized
               trsp.error(1)       := atsPort.rsp.pageFault
               trsp.error(0)       := atsPort.rsp.accessFault
+              trsp.dirtyLogFault  := atsPort.rsp.dirtyLogFault
               goto(IDLE)
             } otherwise {
               address             := atsPort.rsp.address
@@ -228,6 +230,7 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
               trsp.valid        := rsp.valid
               trsp.data         := rsp.data
               trsp.error(0)     := rsp.error
+              trsp.dirtyLogFault := False
               goto(IDLE)
             }
           }
@@ -264,6 +267,7 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
         trsp.valid          := False
         trsp.error          := B(0)
         trsp.implicitWrite  := False
+        trsp.dirtyLogFault  := False
         trsp.data.assignDontCare()
         trsp.updated.assignDontCare()
 
@@ -300,11 +304,12 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
           when(atsPort.rsp.valid) {
             atsPort.rsp.ready := True
             /* check permission */
-            when (!atsPort.rsp.bypass && atsPort.rsp.pageFault || atsPort.rsp.accessFault) {
+            when (!atsPort.rsp.bypass && (atsPort.rsp.pageFault || atsPort.rsp.accessFault || atsPort.rsp.dirtyLogFault)) {
               trsp.valid          := True
               trsp.data           := atsPort.rsp.address.asBits.resized
               trsp.error(1)       := atsPort.rsp.pageFault
               trsp.error(0)       := atsPort.rsp.accessFault
+              trsp.dirtyLogFault  := atsPort.rsp.dirtyLogFault
               trsp.implicitWrite  := atsPort.rsp.hw
               goto(IDLE)
             } otherwise {
@@ -340,6 +345,7 @@ class TranslatedDBusAccessPlugin(val withPtwTlb: Boolean = false) extends FiberP
               trsp.data           := rsp.data
               trsp.error(0)       := rsp.error
               trsp.implicitWrite  := False
+              trsp.dirtyLogFault  := False
               trsp.updated        := rsp.updated
               goto(IDLE)
             }
