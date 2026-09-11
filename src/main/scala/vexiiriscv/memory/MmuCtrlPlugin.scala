@@ -34,6 +34,7 @@ class MmuCtrlPlugin(val p: MmuCtrlParameters, supportSatpMode: Boolean, supportH
     val priv = host[PrivilegedPlugin]
     val csr = host[CsrAccessPlugin]
     val pte = host.get[PteUpdatePlugin]
+    val withDirtyLog = host.get[ShadowMmuPlugin].exists(_.withDirtyLog)
 
     val csrLock = retains(csr.csrLock)
 
@@ -138,6 +139,24 @@ class MmuCtrlPlugin(val p: MmuCtrlParameters, supportSatpMode: Boolean, supportH
       }
     }
     val hadue = pte.nonEmpty.mux(henvcfg.adue, False)
+
+    val updateLog = withDirtyLog generate DefaultPteUpdateLog(hgatpSpec.entryBytes, false)
+    if (withDirtyLog) {
+      csr.readWrite(CSR.HDLTCTL, 0 -> updateLog.state.enable)
+      csr.read(CSR.HDLTCTL, 10 -> updateLog.state.address)
+      csr.read(CSR.HDLTCTL, 1 -> updateLog.state.size)
+      csr.onWrite(CSR.HDLTCTL, true) {
+        val ppnWidth = widthOf(updateLog.state.address)
+        val size = csr.bus.write.bits(1, 4 bits).asUInt.min(9)
+        val ppn = csr.bus.write.bits(10, ppnWidth bits).asUInt
+        val mask = ppn.getAllTrue |<< size
+        val physicalMask = U((BigInt(1) << Math.min(ppnWidth, physicalWidth - 12)) - 1, ppnWidth bits)
+        updateLog.state.size := size
+        updateLog.state.address := ppn & mask & physicalMask
+      }
+
+      csr.readWrite(CSR.HDLTIDX, 0 -> updateLog.state.counter)
+    }
 
     csrLock.release()
   }

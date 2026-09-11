@@ -568,6 +568,7 @@ class ParamSimple() {
   def checkISA(exts: String*) = extension.check(exts :_*)
 
   def withMmu = extension.withSupervisor && !disableMmu
+  def withDirtyLog = checkISA("shdlt")
 
   def fixIsaParams() = {
     if(privParam.imsicInterrupts > 0) {
@@ -982,6 +983,7 @@ class ParamSimple() {
         spec = if (xlen == 32) MmuSpec.sv32 else MmuSpec.sv39,
         physicalWidth = physicalWidth,
         vmidWidth = vmidWidth,
+        withDirtyLog = withDirtyLog
       )
     }
 
@@ -1306,7 +1308,7 @@ class ParamSimple() {
     if(extension.withIndirectCsr) plugins += new IndirectCsrPlugin(extension.withSscsrind, privParam.withHypervisor && extension.withSscsrind)
     if(privParam.withImsic) plugins += new ImsicPlugin(privParam)
     plugins += new PrivilegedPlugin(privParam, withHartIdInput.mux(null, hartId until hartId+hartCount))
-    plugins += new TrapPlugin(trapAt = intWritebackAt, recordHtinst = recordHtinst)
+    plugins += new TrapPlugin(trapAt = intWritebackAt, recordHtinst = recordHtinst, withDirtyLog = withDirtyLog)
     if(withTesterPlugin) plugins += new TesterPlugin()
     plugins += new EnvPlugin(early0, executeAt = 0)
     // RISC-V debug spec Ch. 6 : using several DTM at once isn't supported, SWD replaces the JTAG ones.

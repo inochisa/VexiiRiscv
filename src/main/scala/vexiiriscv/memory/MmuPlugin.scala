@@ -351,7 +351,7 @@ class MmuPlugin(var spec : MmuSpec,
 
     accessLock.release()
 
-    val pteUpdate = pte.map(_.newPteUpdate(0, priv.implementHypervisor, spec.entryBytes))
+    val pteUpdate = pte.map(_.newPteUpdate(0, spec.entryBytes, priv.implementHypervisor, false))
 
     pteLock.foreach(_.release())
 
@@ -708,6 +708,7 @@ class MmuPlugin(var spec : MmuSpec,
 
         cmd.valid    := False
         cmd.address  := load.address
+        cmd.level    := 0
         cmd.expected := load.readed.resized
         cmd.mask.A   := permCheck.rsp.needAccess
         cmd.mask.D   := permCheck.rsp.needDirty
@@ -721,6 +722,7 @@ class MmuPlugin(var spec : MmuSpec,
         rsp.pageFault.assignDontCare()
         rsp.accessFault.assignDontCare()
         rsp.guestFault.assignDontCare()
+        rsp.dirtyLogFault.assignDontCare()
         rsp.bypass.assignDontCare()
         rsp.pf.assignDontCare()
         rsp.ae_ptw.assignDontCare()
@@ -759,7 +761,8 @@ class MmuPlugin(var spec : MmuSpec,
         val accessFault = pteReadError || (!pteFault && !permissionFault && leafAccessFault)
         val guestFault = shadowReadError && !pteReadError
         val translationFault = pteFault || leafAccessFault
-        val adFault = !translationFault && permCheck.rsp.needUpdate && !load.allowAdUpdate
+        val dirtyLogFault = load.rsp.dirtyLogFault
+        val adFault = !translationFault && !dirtyLogFault && permCheck.rsp.needUpdate && !load.allowAdUpdate
 
         def doneLogic() : Unit = {
           val translatedAddress = load.levelToPhysicalAddress(levelId)
@@ -779,6 +782,7 @@ class MmuPlugin(var spec : MmuSpec,
             o.pageFault := Mux(pteFault, pageFault, permissionFault || adFault)
             o.accessFault := accessFault
             o.guestFault := shadowReadError
+            o.dirtyLogFault := dirtyLogFault
             o.pf  := pageFault
             o.hr  := isTwoStage && shadowReadError && !implicitGuestFaultIsWrite
             o.hw  := isTwoStage && shadowReadError && implicitGuestFaultIsWrite
@@ -796,7 +800,7 @@ class MmuPlugin(var spec : MmuSpec,
         def rspCheck(): Unit = {
           val context = WhenBuilder()
 
-          context.when(translationFault || permissionFault || adFault) {
+          context.when(translationFault || permissionFault || dirtyLogFault || adFault) {
             goto(DONE(levelId))
           }
           if (pte.nonEmpty) context.when(load.allowAdUpdate && permCheck.rsp.needUpdate) {
@@ -847,6 +851,7 @@ class MmuPlugin(var spec : MmuSpec,
 
           UPDATE_CMD(levelId) whenIsActive{
             cmd.valid    := True
+            cmd.level    := U(levelId)
             when (cmd.ready) {
               load.rsp.ready := True
               goto(UPDATE_RSP(levelId))
@@ -863,9 +868,10 @@ class MmuPlugin(var spec : MmuSpec,
                 inject.rsp.valid := True
                 inject.rsp.data  := rsp.data
                 inject.rsp.error := rsp.error
+                inject.rsp.dirtyLogFault := rsp.logFault
                 when (inject.rsp.ready) {
                   rsp.ready := True
-                  when (!storageEnable || rsp.error.orR) {
+                  when (!storageEnable || rsp.error.orR || rsp.logFault) {
                     goto(DONE(levelId))
                   } otherwise {
                     goto(REFILL(levelId))
