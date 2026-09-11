@@ -23,6 +23,22 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 object VexiiRiscvProbe {
+  private[test] case class PteCasTraceEvent(hartId: Int, sourceId: Int,
+                                             observedCycle: Long, address: Long,
+                                             lengthBytes: Int, expected: Long,
+                                             desired: Long, observed: Long,
+                                             error: Boolean, updated: Boolean)
+
+  private[test] def broadcastPteCas(backends: Iterable[TraceBackend],
+                                     nextAttemptId: () => Long,
+                                     event: PteCasTraceEvent): Unit = {
+    val attemptId = nextAttemptId()
+    backends.foreach(_.mmuPteCas(
+      event.hartId, event.sourceId, attemptId, event.observedCycle,
+      event.address, event.lengthBytes, event.expected, event.desired,
+      event.observed, event.error, event.updated))
+  }
+
   def amoWriteValue(operation: Int, bytes: Int, operand: Long, oldMemoryValue: Long): Long = {
     import LsuCachelessBusAmo._
 
@@ -91,6 +107,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   }
 
   val harts = hartsIds.map(new HartCtx(_)).toArray
+  val mmuStoreAttemptIds = mutable.HashMap[(Int, Int), Long]().withDefaultValue(0L)
   val wbp = cpu.host[WhiteboxerPlugin].logic.get
   val proxies = new wbp.Proxies(){
     override def interrupt(hartId: Int, intId: Int, value: Boolean): Unit = {
@@ -725,6 +742,41 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
     }
   }
 
+  def checkPteUpdates(): Unit = {
+    val pteUpdate = proxies.pteUpdateBroadcast
+    if (pteUpdate.fire.toBoolean) {
+      val hartId = pteUpdate.hartId.toInt
+      val hart = harts(hartId)
+      val sourceId = pteUpdate.source.toInt
+      val address = pteUpdate.address.toLong
+      val bytes = 1 << pteUpdate.size.toInt
+      val expected = pteUpdate.expected.toLong
+      val data = pteUpdate.data.toLong
+      val observed = pteUpdate.observed.toLong
+      val error = pteUpdate.error.toBoolean
+      val cas = pteUpdate.cas.toBoolean
+      val updated = pteUpdate.updated.toBoolean
+      val key = hart.hartId -> sourceId
+
+      def nextAttemptId(): Long = {
+        val next = mmuStoreAttemptIds(key) + 1
+        mmuStoreAttemptIds(key) = next
+        next
+      }
+
+      if(cas) {
+        VexiiRiscvProbe.broadcastPteCas(
+          backends, () => nextAttemptId(),
+          VexiiRiscvProbe.PteCasTraceEvent(
+            hart.hartId, sourceId, cycle, address, bytes,
+            expected, data, observed, error, updated))
+      }
+      if(error || updated) {
+        backends.foreach(_.mmuStore(hart.hartId, address, bytes, data, error))
+      }
+    }
+  }
+
   def checkBroadcasts(): Unit = {
     import proxies.storeBroadcast
     if (storeBroadcast.fire.toBoolean) {
@@ -750,6 +802,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   cpu.clockDomain.onSamplings {
     if(enabled) {
       checkPipelines()
+      checkPteUpdates()
       checkCommits()
       if(!autoStoreBroadcast) checkBroadcasts()
       checkTraps()
