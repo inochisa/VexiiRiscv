@@ -1,6 +1,6 @@
 package vexiiriscv.test
 
-import rvls.spinal.{TraceBackend, TraceIo}
+import rvls.spinal.{MmuStorePhysicalState, TraceBackend, TraceIo}
 import spinal.core._
 import spinal.core.sim._
 import spinal.lib.bus.misc.SizeMapping
@@ -106,6 +106,9 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   }
 
   val harts = hartsIds.map(new HartCtx(_)).toArray
+  case class PendingMmuStore(attemptId: Long, observedCycle: Long,
+                             address: Long, bytes: Int, data: Long)
+  val pendingMmuStores = mutable.HashMap[(Int, Int), PendingMmuStore]()
   val mmuStoreAttemptIds = mutable.HashMap[(Int, Int), Long]().withDefaultValue(0L)
   val wbp = cpu.host[WhiteboxerPlugin].logic.get
   val proxies = new wbp.Proxies(){
@@ -161,6 +164,12 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
   }
 
   def close(): Unit = {
+    if(pendingMmuStores.nonEmpty) {
+      val entries = pendingMmuStores.toSeq.sortBy(_._1).map { case ((hartId, sourceId), event) =>
+        f"hart=$hartId source=$sourceId attempt=${event.attemptId} address=0x${event.address}%016x"
+      }.mkString(", ")
+      throw new IllegalStateException(s"unresolved physical MMU logger writes at simulation end: $entries")
+    }
     harts.foreach(_.close())
     if(withRvls) rvls.jni.Frontend.deleteDisassemble(disass)
   }
@@ -754,6 +763,7 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
       val data = pteUpdate.data.toLong
       val observed = pteUpdate.observed.toLong
       val error = pteUpdate.error.toBoolean
+      val logger = pteUpdate.logger.toBoolean
       val cas = pteUpdate.cas.toBoolean
       val updated = pteUpdate.updated.toBoolean
       val key = hart.hartId -> sourceId
@@ -764,15 +774,56 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
         next
       }
 
+      def tracePhysical(event: PendingMmuStore,
+                        state: MmuStorePhysicalState.Value,
+                        eventError: Boolean): Unit = {
+        backends.foreach(_.mmuStorePhysical(
+          hart.hartId, sourceId, event.attemptId, event.observedCycle,
+          event.address, event.bytes, event.data, eventError, state))
+      }
+
+      def architecturalStore(storeAddress: Long, storeBytes: Int,
+                             storeData: Long, storeError: Boolean): Unit = {
+        backends.foreach(_.mmuStore(
+          hart.hartId, storeAddress, storeBytes, storeData, storeError))
+      }
+
       if(cas) {
         VexiiRiscvProbe.broadcastPteCas(
-          backends, () => nextAttemptId(),
+          backends, () => pendingMmuStores.get(key).map(_.attemptId).getOrElse(nextAttemptId()),
           VexiiRiscvProbe.PteCasTraceEvent(
             hart.hartId, sourceId, cycle, address, bytes,
             expected, data, observed, error, updated))
       }
-      if(error || updated) {
-        backends.foreach(_.mmuStore(hart.hartId, address, bytes, data, error))
+
+      if(logger && !cas) {
+        if(pendingMmuStores.contains(key)) {
+          throw new IllegalStateException(
+            s"physical MMU logger write overwrote a pending attempt for hart=${hart.hartId} source=$sourceId")
+        }
+        val event = PendingMmuStore(nextAttemptId(), cycle, address, bytes, data)
+        if(error) {
+          tracePhysical(event, MmuStorePhysicalState.Error, eventError = true)
+          architecturalStore(address, bytes, data, storeError = true)
+        } else {
+          if(!updated) {
+            throw new IllegalStateException(
+              s"successful physical MMU logger write was not updated for hart=${hart.hartId} source=$sourceId")
+          }
+          pendingMmuStores(key) = event
+          tracePhysical(event, MmuStorePhysicalState.Pending, eventError = false)
+        }
+      } else if(logger && cas && pendingMmuStores.contains(key)) {
+        val event = pendingMmuStores.remove(key).get
+        if(error || updated) {
+          tracePhysical(event, MmuStorePhysicalState.Committed, eventError = false)
+          architecturalStore(event.address, event.bytes, event.data, storeError = false)
+          architecturalStore(address, bytes, data, error)
+        } else {
+          tracePhysical(event, MmuStorePhysicalState.Superseded, eventError = false)
+        }
+      } else if(error || updated) {
+        architecturalStore(address, bytes, data, error)
       }
     }
   }
