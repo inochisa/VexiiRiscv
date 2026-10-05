@@ -22,6 +22,22 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 object VexiiRiscvProbe {
+  private[test] case class PteCasTraceEvent(hartId: Int, sourceId: Int,
+                                             observedCycle: Long, address: Long,
+                                             lengthBytes: Int, expected: Long,
+                                             desired: Long, observed: Long,
+                                             error: Boolean, updated: Boolean)
+
+  private[test] def broadcastPteCas(backends: Iterable[TraceBackend],
+                                     nextAttemptId: () => Long,
+                                     event: PteCasTraceEvent): Unit = {
+    val attemptId = nextAttemptId()
+    backends.foreach(_.mmuPteCas(
+      event.hartId, event.sourceId, attemptId, event.observedCycle,
+      event.address, event.lengthBytes, event.expected, event.desired,
+      event.observed, event.error, event.updated))
+  }
+
   def amoWriteValue(operation: Int, bytes: Int, operand: Long, oldMemoryValue: Long): Long = {
     import LsuCachelessBusAmo._
 
@@ -749,9 +765,11 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
       }
 
       if(cas) {
-        backends.foreach(_.mmuPteCas(
-          hart.hartId, sourceId, nextAttemptId(), cycle, address, bytes,
-          expected, data, observed, error, updated))
+        VexiiRiscvProbe.broadcastPteCas(
+          backends, () => nextAttemptId(),
+          VexiiRiscvProbe.PteCasTraceEvent(
+            hart.hartId, sourceId, cycle, address, bytes,
+            expected, data, observed, error, updated))
       }
       if(error || updated) {
         backends.foreach(_.mmuStore(hart.hartId, address, bytes, data, error))
