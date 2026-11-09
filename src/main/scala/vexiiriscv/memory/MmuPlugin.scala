@@ -733,6 +733,7 @@ class MmuPlugin(var spec : MmuSpec,
 
         cmd.valid    := False
         cmd.address  := load.address
+        cmd.level    := 0
         cmd.expected := load.readed.resized
         cmd.mask.A   := permCheck.rsp.needAccess
         cmd.mask.D   := permCheck.rsp.needDirty
@@ -880,6 +881,7 @@ class MmuPlugin(var spec : MmuSpec,
 
           UPDATE_CMD(levelId) whenIsActive{
             cmd.valid    := True
+            cmd.level    := U(levelId)
             when (cmd.ready) {
               load.rsp.ready := True
               goto(UPDATE_RSP(levelId))

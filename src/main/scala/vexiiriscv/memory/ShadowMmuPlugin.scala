@@ -353,6 +353,7 @@ class ShadowMmuPlugin(var spec : MmuSpec,
 
         cmd.valid    := False
         cmd.address  := load.address
+        cmd.level    := 0
         cmd.expected := load.readed.resized
         cmd.mask.A   := load.needAccess
         cmd.mask.D   := load.needDirty
@@ -461,6 +462,7 @@ class ShadowMmuPlugin(var spec : MmuSpec,
 
           UPDATE_CMD(levelId) whenIsActive{
             cmd.valid    := True
+            cmd.level    := U(levelId)
             needDirty    := load.needDirty
             when (cmd.ready) {
               load.rsp.ready := True

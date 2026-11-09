@@ -21,6 +21,7 @@ case class PteUpdateCmd(requestGuest: Boolean, requestLog: Boolean) extends Bund
   val address = Global.PHYSICAL_ADDRESS()
   val expected = Bits(Riscv.XLEN bits)
   val guest = requestGuest generate Bool()
+  val level = UInt(2 bits)
   val mask = new Bundle {
     val A = Bool()
     val D = Bool()
@@ -38,7 +39,7 @@ case class PteUpdateRsp() extends Bundle {
 
 trait PteUpdateLog {
   def recorded(address: UInt, guest: Bool): Bool
-  def data(address: UInt, guest: Bool): Bits
+  def data(gppn: UInt, level: UInt, guest: Bool): Bits
   def full(address: UInt, guest: Bool): Bool
   def bufferAddress(address: UInt, guest: Bool): UInt
   def indexIncrease(address: UInt, guest: Bool): Unit
@@ -49,6 +50,23 @@ object DefaultPteUpdateLog {
     require(entryBytes == 4 || entryBytes == 8)
     val pageShift = 12 - log2Up(entryBytes)
     U(1 << pageShift, 20 bits) |<< size
+  }
+
+  private[memory] def entryData(gppn: UInt, level: UInt, entryBytes: Int): Bits = {
+    require(entryBytes == 4 || entryBytes == 8)
+    val pageShift = 12 - log2Up(entryBytes)
+    val aligned = UInt(gppn.getWidth bits)
+    aligned := gppn
+    when(level >= 1) {
+      aligned(pageShift - 1 downto 0) := 0
+    }
+    if (entryBytes == 8) when(level >= 2) {
+      aligned(2 * pageShift - 1 downto pageShift) := 0
+    }
+    val entry = Bits(gppn.getWidth + 12 bits)
+    entry := (aligned << 12).asBits
+    entry(2 downto 1) := level.asBits
+    entry
   }
 }
 
@@ -75,7 +93,7 @@ case class DefaultPteUpdateLog(entryBytes: Int, requestGuest: Boolean = false) e
 
   def targetState[T <: Data](guest: Bool, f: LogState => T) = requestGuest.mux(guest.mux(f(guestState), f(state)), f(state))
   def recorded(gppn: UInt, guest: Bool): Bool = targetState(guest, _.enable)
-  def data(gppn: UInt, guest: Bool): Bits = (gppn << 12).asBits.resized
+  def data(gppn: UInt, level: UInt, guest: Bool): Bits = DefaultPteUpdateLog.entryData(gppn, level, entryBytes).resized
   def full(gppn: UInt, guest: Bool): Bool = targetState(guest, _.full)
   def bufferAddress(gppn: UInt, guest: Bool): UInt = targetState(guest, _.bufferAddress).resized
   def indexIncrease(gppn: UInt, guest: Bool): Unit = {
@@ -244,7 +262,7 @@ class PteUpdatePlugin extends FiberPlugin {
           ucmd.valid    := True
           ucmd.address  := logger.bufferAddress(request.virtualPPN, currentGuest)
           ucmd.cas      := False
-          ucmd.data     := logger.data(request.virtualPPN, currentGuest)
+          ucmd.data     := logger.data(request.virtualPPN, request.level, currentGuest)
 
           when (ucmd.ready) {
             goto(LOG_RSP)
