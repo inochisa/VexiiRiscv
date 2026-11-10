@@ -753,6 +753,18 @@ class VexiiRiscvProbe(cpu : VexiiRiscv, kb : Option[konata.Backend], var withRvl
 
   def checkPteUpdates(): Unit = {
     val pteUpdate = proxies.pteUpdateBroadcast
+    if (pteUpdate.requestFire.toBoolean) {
+      backends.foreach(_.mmuUpdateAccepted(
+        harts(pteUpdate.hartId.toInt).hartId, pteUpdate.requestSource.toInt,
+        cycle, pteUpdate.requestAddress.toLong, 1 << pteUpdate.requestSize.toInt,
+        pteUpdate.requestExpected.toLong, pteUpdate.requestData.toLong,
+        pteUpdate.requestLogger.toBoolean, pteUpdate.requestCas.toBoolean))
+    }
+    if (pteUpdate.redoFire.toBoolean) {
+      backends.foreach(_.mmuUpdateRedo(
+        harts(pteUpdate.hartId.toInt).hartId, pteUpdate.redoSource.toInt,
+        cycle, pteUpdate.redoCas.toBoolean))
+    }
     if (pteUpdate.fire.toBoolean) {
       val hartId = pteUpdate.hartId.toInt
       val hart = harts(hartId)

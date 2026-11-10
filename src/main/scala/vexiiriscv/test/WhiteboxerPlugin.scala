@@ -289,8 +289,21 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
       val logger = Bool()
       val cas = Bool()
       val updated = Bool()
+      val requestFire = Bool()
+      val requestSource = UInt(8 bits)
+      val requestAddress = Global.PHYSICAL_ADDRESS()
+      val requestSize = UInt(2 bits)
+      val requestExpected = Bits(Riscv.XLEN bits)
+      val requestData = Bits(Riscv.XLEN bits)
+      val requestLogger = Bool()
+      val requestCas = Bool()
+      val redoFire = Bool()
+      val redoSource = UInt(8 bits)
+      val redoCas = Bool()
       SimPublic(fire, hartId, size, address, expected, data, observed,
-        error, source, logger, cas, updated)
+        error, source, logger, cas, updated, requestFire, requestSource,
+        requestAddress, requestSize, requestExpected, requestData,
+        requestLogger, requestCas, redoFire, redoSource, redoCas)
 
       fire := False
       hartId := U(0).resized
@@ -319,6 +332,23 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
         val pendingSource = Reg(UInt(8 bits))
         val pendingLogger = Reg(Bool())
         val pendingCas = Reg(Bool())
+
+        requestFire := bus.cmd.fire
+        requestSource := p.logic.update.source.resized
+        requestAddress := bus.cmd.address
+        requestSize := bus.cmd.size
+        requestExpected := bus.cmd.expected
+        requestData := bus.cmd.data
+        requestCas := bus.cmd.cas
+        requestLogger := False
+        for ((update, sourceId) <- pteUpdate.updaters.zipWithIndex if update.requestLog) {
+          when(p.logic.update.source === sourceId) {
+            requestLogger := True
+          }
+        }
+        redoFire := bus.rsp.valid && bus.rsp.redo
+        redoSource := pendingSource
+        redoCas := pendingCas
 
         when(bus.cmd.fire) {
           assert(!pending, "physical update context was overwritten")
@@ -356,6 +386,19 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
           updated := bus.rsp.updated
         }
       })
+      if(tap.isEmpty) {
+        requestFire := False
+        requestSource := U(0).resized
+        requestAddress := U(0).resized
+        requestSize := U(0).resized
+        requestExpected := B(0, Riscv.XLEN bits)
+        requestData := B(0, Riscv.XLEN bits)
+        requestLogger := False
+        requestCas := False
+        redoFire := False
+        redoSource := U(0).resized
+        redoCas := False
+      }
     }
 
     val wfi = wrap(host[TrapPlugin].logic.harts.map(_.trap.fsm.wfi).asBits)
@@ -576,6 +619,17 @@ class WhiteboxerPlugin(withOutputs : Boolean) extends FiberPlugin{
       val logger = pteUpdateBroadcast.logger.simProxy()
       val cas = pteUpdateBroadcast.cas.simProxy()
       val updated = pteUpdateBroadcast.updated.simProxy()
+      val requestFire = pteUpdateBroadcast.requestFire.simProxy()
+      val requestSource = pteUpdateBroadcast.requestSource.simProxy()
+      val requestAddress = pteUpdateBroadcast.requestAddress.simProxy()
+      val requestSize = pteUpdateBroadcast.requestSize.simProxy()
+      val requestExpected = pteUpdateBroadcast.requestExpected.simProxy()
+      val requestData = pteUpdateBroadcast.requestData.simProxy()
+      val requestLogger = pteUpdateBroadcast.requestLogger.simProxy()
+      val requestCas = pteUpdateBroadcast.requestCas.simProxy()
+      val redoFire = pteUpdateBroadcast.redoFire.simProxy()
+      val redoSource = pteUpdateBroadcast.redoSource.simProxy()
+      val redoCas = pteUpdateBroadcast.redoCas.simProxy()
     }
 
     class LearnProxy(port: Flow[LearnCmd]) {
