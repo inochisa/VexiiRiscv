@@ -41,6 +41,7 @@ bin/
 .cache-main
 
 #User
+/build/
 /*.vhd
 /*.v
 *.cf
