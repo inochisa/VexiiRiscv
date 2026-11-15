@@ -326,10 +326,22 @@ class TestOptions {
     checkConfig { _ => if(passPolicy == "all" && failPolicy == "all") failure("--pass-policy and --fail-policy cannot both be all") else success }
   }
 
-  def test(compiled : SimCompiled[TestBenchDut]): Unit = {
+  def test(compiled : SimCompiled[TestBenchDut]): Unit = test(compiled, None)
+
+  def test(compiled : SimCompiled[TestBenchDut], cancelled: Option[() => Boolean]): Unit = {
+    require(!dualSim || cancelled.isEmpty, "Server cancellation is not supported by dual simulation")
     dualSim match {
       case true => DualSimTracer.withCb(compiled, window = 200000 * 10, seed=seed)(test)
-      case false => compiled.doSimUntilVoid(name = getTestName(), seed=seed) { dut => disableSimWave(); test(dut, f => f) }
+      case false => compiled.doSimUntilVoid(name = getTestName(), seed=seed) { dut =>
+        disableSimWave()
+        cancelled.foreach { requested => fork {
+          while(true) {
+            sleep(10000)
+            if(requested()) simFailure("Server task cancelled")
+          }
+        }}
+        test(dut, f => f)
+      }
     }
   }
 
