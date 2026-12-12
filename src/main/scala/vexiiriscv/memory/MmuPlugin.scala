@@ -544,6 +544,32 @@ class MmuPlugin(var spec : MmuSpec,
       }
     }
 
+    val lookup = new Area {
+      def newQuery() = MmuTlbStorageEntryQuery(UInt(MIXED_WIDTH bits), Bits(asidWidth bits), Bits(mcp.p.vmidWidth bits), Bool())
+      val refillQuery = newQuery()
+      val invalidateQuery = newQuery()
+      val storageOh = Bits(storages.size bits)
+      val anyAsid, anyAddress, force = Bool()
+
+      val levels = for ((storage, sid) <- storages.zipWithIndex) yield {
+        for (sl <- storage.sl) yield new Area {
+          def storageLevel = sl
+          val entriesAtAddress = sl.ways.map(_.readAsync(sl.write.address))
+          val hits = B(entriesAtAddress.map(entry => entry.valid && entry.hit(refillQuery)))
+          val hit = hits.orR
+          val selectedHit = storageOh(sid) && hit
+          val allocWay = UIntToOh(sl.allocId).resize(sl.slp.ways)
+          val refillMask = Mux(hit, OHMasking.firstV2(hits), allocWay).andMask(storageOh(sid))
+          val invalidateMask = B(entriesAtAddress.map(_.needFlush(invalidateQuery, anyAsid, False, anyAddress) || force))
+        }
+      }
+
+      val refillAt = for (levelId <- spec.levels.indices) yield new Area {
+        val targets = levels.map(_.filter(_.storageLevel.slp.id <= levelId).maxBy(_.storageLevel.slp.id))
+        val needUpdate = targets.map(_.selectedHit).orR
+      }
+    }
+
     // Implement the TLB storage refill FSM
     val refill = new StateMachine{
       val IDLE = new State
@@ -566,6 +592,12 @@ class MmuPlugin(var spec : MmuSpec,
       val asid = Reg(Bits(asidWidth bits))
       val vmid = Reg(B(0, mcp.p.vmidWidth bits))
       val implicitGuestFaultIsWrite = RegInit(False)
+
+      lookup.refillQuery.address := virtual
+      lookup.refillQuery.asid := asid
+      lookup.refillQuery.vmid := vmid
+      lookup.refillQuery.guest := isTwoStage
+      lookup.storageOh := storageOhReg
 
       arbiter.io.output.ready := False
       IDLE whenIsActive {
@@ -845,14 +877,13 @@ class MmuPlugin(var spec : MmuSpec,
         })
 
         REFILL(levelId) whenIsActive {
-          for((storage, sid) <- storages.zipWithIndex){
-            val storageLevelId = storage.self.p.levels.filter(_.id <= levelId).map(_.id).max
-            val storageLevel = storage.sl.find(_.slp.id == storageLevelId).get
+          val result = lookup.refillAt(levelId)
+          for (target <- result.targets) {
+            val storageLevel = target.storageLevel
             val specLevel = storageLevel.level
 
-            val sel = storageOhReg(sid)
-            storageLevel.write.mask                 := UIntToOh(storageLevel.allocId).andMask(sel).resized
-            storageLevel.write.address              := virtual(storageLevel.lineRange)
+            storageLevel.write.address := virtual(storageLevel.lineRange)
+            storageLevel.write.mask := target.refillMask
             storageLevel.write.data.valid           := True
             storageLevel.write.data.virtualAddress  := virtual(specLevel.virtualOffset + log2Up(storageLevel.slp.sets), widthOf(storageLevel.write.data.virtualAddress) bits)
             storageLevel.write.data.physicalAddress := (load.levelToPhysicalAddress(levelId) >> specLevel.virtualOffset).resized
@@ -869,7 +900,7 @@ class MmuPlugin(var spec : MmuSpec,
               storageLevel.write.data.dirty := load.flags.D
             }
 
-            storageLevel.allocId.increment()
+            when(!result.needUpdate) { storageLevel.allocId.increment() }
           }
           goto(DONE(levelId))
         }
@@ -894,12 +925,13 @@ class MmuPlugin(var spec : MmuSpec,
 
       val anyAsid = (asidWidth > 0).mux(RegInit(False), True)
       val anyAddress = RegInit(False)
-      val query = MmuTlbStorageEntryQuery(
-        address = address,
-        asid    = asid,
-        vmid    = vmid,
-        guest   = withGuestSfenceCheck.mux(guest, False)
-      )
+      lookup.invalidateQuery.address := address
+      lookup.invalidateQuery.asid := asid
+      lookup.invalidateQuery.vmid := vmid
+      lookup.invalidateQuery.guest := withGuestSfenceCheck.mux(guest, False)
+      lookup.anyAsid := anyAsid
+      lookup.anyAddress := anyAddress
+      lookup.force := force
 
       arbiter.io.output.ready := False
       when(!busy){
@@ -917,14 +949,10 @@ class MmuPlugin(var spec : MmuSpec,
       } otherwise {
         assert(HART_COUNT.get == 1)
         /* For addressed invalidation, each way only has at most one set will hit */
-        for (storage <- storages; sl <- storage.sl) {
-          val invalidateReadAddress = Mux(anyAddress, counter.resized, address(sl.lineRange))
-          val mask = B(sl.ways.map(way => {
-            val entry = way.readAsync(invalidateReadAddress)
-            entry.needFlush(query, anyAsid, False, anyAddress) || force
-          }))
-          sl.write.mask := mask
-          sl.write.address := invalidateReadAddress
+        for (level <- lookup.levels.flatten) {
+          val sl = level.storageLevel
+          sl.write.address := Mux(anyAddress, counter.resized, address(sl.lineRange))
+          sl.write.mask := level.invalidateMask
           sl.write.data.valid := False
         }
         when (anyAddress) {
