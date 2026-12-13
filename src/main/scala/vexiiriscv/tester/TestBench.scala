@@ -1,6 +1,6 @@
 package vexiiriscv.tester
 
-import rvls.spinal.{FileBackend, RvlsBackend}
+import rvls.spinal.{FileBackend, RvlsBackend, TraceBackend}
 import spinal.core._
 import spinal.core.sim._
 import spinal.core.fiber.Fiber
@@ -206,6 +206,7 @@ class TestOptions {
   var traceWave = false
   var traceKonata = false
   var traceRvlsLog = false
+  var traceMcAccessAudit = false
   var traceSpikeLog = false
   var printStats = false
   var withProbe = true
@@ -263,6 +264,8 @@ class TestOptions {
       .text("Enable Konata instruction tracing.")
     opt[Unit]("with-rvls-log").action { (v, c) => traceRvlsLog = true }
       .text("Write the RVLS trace log.")
+    opt[Unit]("mc-access-audit-trace").action { (v, c) => traceMcAccessAudit = true }
+      .text("Write MC ACCESS epoch/timing boundaries, traps and MMU events to audit-trace.log.")
     opt[Unit]("with-spike-log").action { (v, c) => traceSpikeLog = true }
       .text("Enable RVLS Spike-compatible debug logging.")
     opt[Unit]("no-stdin").action { (v, c) => withStdIn = false }
@@ -419,7 +422,11 @@ class TestOptions {
     }
 
     // Things to enable when we want to collect traces
-    val tracerFile = traceRvlsLog.option(new FileBackend(new File(currentTestPath(), "tracer.log")))
+    val loadedElfs = elfs.map(new Elf(_, xlen))
+    val tracerFile: Option[TraceBackend] = if (traceMcAccessAudit) {
+      require(!traceRvlsLog && loadedElfs.size == 1, "MC ACCESS audit trace requires one ELF and excludes full RVLS logging")
+      Some(new McAccessAuditTrace(new File(currentTestPath(), "audit-trace.log"), loadedElfs.head))
+    } else traceRvlsLog.option(new FileBackend(new File(currentTestPath(), "tracer.log")))
     onTrace {
       if (traceWave) enableSimWave()
       if (withRvlsCheck && traceSpikeLog) rvls.debug()
@@ -427,7 +434,7 @@ class TestOptions {
 
       tracerFile.foreach{f =>
         f.spinalSimFlusher(10 * 10000)
-        f.spinalSimTime(10000)
+        if (!traceMcAccessAudit) f.spinalSimTime(10000)
         probes.foreach(_.add(f))
       }
 
@@ -475,10 +482,7 @@ class TestOptions {
     }
 
     // load elfs
-    val loadedElfs = ArrayBuffer[Elf]()
-    for (file <- elfs) {
-      val elf = new Elf(file, xlen)
-      loadedElfs += elf
+    for (elf <- loadedElfs) {
       elf.load(mem, 0)
       if (withRvlsCheck) rvls.loadElf(0, elf.f)
       tracerFile.foreach(_.loadElf(0, elf.f))
