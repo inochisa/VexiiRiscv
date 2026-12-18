@@ -15,10 +15,14 @@ private[tester] class McAccessAuditTrace(file: File, elf: Elf) extends DummyBack
   private val end = address("epoch_end")
   private val timedStart = address("timed_start") - guest
   private val timedEnd = address("timed_end") - guest
+  // Only random guests need direct evidence for every retired target store.
+  private val randomStore = Option(elf.getELFSymbol("dirtygen_perf_mc_random_store"))
+    .map(_.st_value - guest).getOrElse(-1L)
   private val out = new FileBackend(file)
 
   override def commit(hartId: Int, pc: Long, instruction: Long): Unit =
-    if (pc == start || pc == end || pc == timedStart || pc == timedEnd) out.commit(hartId, pc, instruction)
+    if (pc == start || pc == end || pc == timedStart || pc == timedEnd || pc == randomStore)
+      out.commit(hartId, pc, instruction)
   override def trap(hartId: Int, interrupt: Boolean, code: Int): Unit = out.trap(hartId, interrupt, code)
   override def mmuStore(hartId: Int, address: Long, lengthBytes: Int, data: Long, error: Boolean): Unit =
     out.mmuStore(hartId, address, lengthBytes, data, error)
